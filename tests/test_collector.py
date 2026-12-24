@@ -37,12 +37,16 @@ SYSMON_4698 = (
 
 
 def test_parse_systemtime_truncates_nanoseconds():
+    """Windows timestamps have 9 fractional digits; Python allows 6. They're truncated
+    rather than failing, and kept in UTC."""
     ts = _parse_systemtime("2026-08-20T10:00:00.123456789Z")
     assert ts.year == 2026 and ts.microsecond == 123456
     assert ts.tzinfo == timezone.utc
 
 
 def test_parse_event_xml_process_create():
+    """A Sysmon process-create record parses into Event fields (image, command line,
+    parent, PID)."""
     event = _parse_event_xml(SYSMON_PROC_CREATE)
     assert event.event_id == 1
     assert event.image_name == "cmd.exe"
@@ -52,6 +56,8 @@ def test_parse_event_xml_process_create():
 
 
 def test_parse_event_xml_non_process_event_uses_extra_bag():
+    """Non-process events (4698 task created) keep their fields in `extra`, with empty
+    process fields."""
     event = _parse_event_xml(SYSMON_4698)
     assert event.event_id == 4698
     assert event.extra["TaskName"] == "\\Evil\\Persist"
@@ -59,10 +65,12 @@ def test_parse_event_xml_non_process_event_uses_extra_bag():
 
 
 def _fake_run(stdout):
+    """Helper: a fake successful wevtutil run that printed `stdout`."""
     return subprocess.CompletedProcess(args=["wevtutil"], returncode=0, stdout=stdout, stderr="")
 
 
 def test_read_evtx_skips_malformed_chunks_but_keeps_good_ones():
+    """One corrupt record doesn't throw away the whole log; good records still come through."""
     # One valid record, one truncated/garbage record, concatenated as wevtutil does.
     blob = SYSMON_PROC_CREATE + "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><EventID>oops</EventID></System></Event>"
     with patch("hids.collector.subprocess.run", return_value=_fake_run(blob)):
@@ -72,24 +80,28 @@ def test_read_evtx_skips_malformed_chunks_but_keeps_good_ones():
 
 
 def test_read_evtx_is_unlimited_by_default():
+    """With no limit given, no `/c:` cap is passed, so no events are silently cut off."""
     with patch("hids.collector.subprocess.run", return_value=_fake_run("")) as run:
         list(read_evtx_via_wevtutil("Microsoft-Windows-Sysmon/Operational"))
     assert not any(arg.startswith("/c:") for arg in run.call_args.args[0])
 
 
 def test_read_evtx_passes_max_events_to_wevtutil():
+    """max_events becomes wevtutil's `/c:N` flag."""
     with patch("hids.collector.subprocess.run", return_value=_fake_run("")) as run:
         list(read_evtx_via_wevtutil("Microsoft-Windows-Sysmon/Operational", max_events=500))
     assert "/c:500" in run.call_args.args[0]
 
 
 def test_read_evtx_raises_collector_error_when_wevtutil_missing():
+    """No wevtutil (e.g. not on Windows) raises CollectorError, which the CLI reports cleanly."""
     with patch("hids.collector.subprocess.run", side_effect=FileNotFoundError()):
         with pytest.raises(CollectorError):
             list(read_evtx_via_wevtutil("Microsoft-Windows-Sysmon/Operational"))
 
 
 def test_read_evtx_raises_collector_error_on_wevtutil_failure():
+    """A wevtutil failure (e.g. Sysmon not installed) is raised with its stderr message."""
     err = subprocess.CalledProcessError(returncode=15007, cmd=["wevtutil"], stderr="The channel was not found.")
     with patch("hids.collector.subprocess.run", side_effect=err):
         with pytest.raises(CollectorError, match="channel"):

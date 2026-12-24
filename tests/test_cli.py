@@ -13,12 +13,14 @@ FIXTURE = Path(__file__).parent / "fixtures" / "labeled_events.json"
 
 
 def test_no_subcommand_exits_nonzero():
+    """Running `hids` with no subcommand is a usage error."""
     with pytest.raises(SystemExit) as exc:
         main([])
     assert exc.value.code != 0
 
 
 def test_benchmark_runs_and_reports(capsys):
+    """`hids benchmark` on the labeled fixture prints precision and recall of 1.00."""
     assert main(["benchmark", str(FIXTURE)]) == 0
     out = capsys.readouterr().out
     assert "Precision: 1.00" in out
@@ -26,6 +28,7 @@ def test_benchmark_runs_and_reports(capsys):
 
 
 def test_scan_fixture_prints_ranked_findings(capsys):
+    """`hids scan` prints findings highest score first."""
     assert main(["scan", str(FIXTURE)]) == 0
     out = capsys.readouterr().out
     assert "OFFICE_SPAWNED_SHELL" in out
@@ -34,6 +37,7 @@ def test_scan_fixture_prints_ranked_findings(capsys):
 
 
 def _ps_event(guid, command_line):
+    """Helper: a powershell.exe process-create event with the given ID and command line."""
     return Event(
         event_id=1,
         timestamp=datetime(2026, 10, 23, 10, 0, 0),
@@ -45,6 +49,8 @@ def _ps_event(guid, command_line):
 
 
 def test_scan_groups_identical_processes_and_truncates_long_commands(capsys):
+    """Identical alerts are collapsed into one line ("x3 processes"), and huge command
+    lines are cut short so the output stays readable."""
     blob = "A" * 5000
     events = [_ps_event(f"g{i}", f"powershell.exe -EncodedCommand {blob}") for i in range(3)]
     events.append(_ps_event("other", "powershell.exe -NoProfile -NonInteractive -File x.ps1"))
@@ -59,6 +65,8 @@ def test_scan_groups_identical_processes_and_truncates_long_commands(capsys):
 
 
 def test_scan_with_allowlist_reports_what_it_suppressed(tmp_path, capsys):
+    """--allowlist hides matching processes but lists what it hid and which entry did it,
+    so suppression is never invisible."""
     allow = tmp_path / "allow.json"
     allow.write_text(
         '{"entries": [{"name": "noisy tool", "rule": "ENCODED_POWERSHELL", "command_line": ".* -NonInteractive .*"}]}',
@@ -75,6 +83,7 @@ def test_scan_with_allowlist_reports_what_it_suppressed(tmp_path, capsys):
 
 
 def test_scan_bad_allowlist_exits_2(tmp_path, capsys):
+    """An unreadable allowlist stops the scan with exit code 2 and a clear message."""
     allow = tmp_path / "allow.json"
     allow.write_text("{not json", encoding="utf-8")
     assert main(["scan", str(FIXTURE), "--allowlist", str(allow)]) == 2
@@ -82,24 +91,29 @@ def test_scan_bad_allowlist_exits_2(tmp_path, capsys):
 
 
 def test_scan_reports_collector_error_as_exit_2(capsys):
+    """If the event log can't be read (e.g. no wevtutil), the reason is printed and the
+    exit code is 2."""
     with patch("hids.cli.load_events", side_effect=CollectorError("no wevtutil")):
         assert main(["scan"]) == 2
     assert "no wevtutil" in capsys.readouterr().err
 
 
 def test_audit_credentials_missing_tool_exits_2(capsys):
+    """audit-credentials without credaudit installed exits 2 and says so."""
     with patch("hids.cli.run_credaudit", side_effect=CredauditNotFound("not installed")):
         assert main(["audit-credentials"]) == 2
     assert "not installed" in capsys.readouterr().err
 
 
 def test_audit_credentials_exit_1_on_high_severity():
+    """A HIGH finding makes the exit code 1, so scripts and CI can gate on it."""
     high = CredentialFinding("extension_permission", "HIGH", "t", "d", "loc", "fix")
     with patch("hids.cli.run_credaudit", return_value=[high]):
         assert main(["audit-credentials"]) == 1
 
 
 def test_audit_credentials_exit_0_when_only_low(capsys):
+    """LOW findings alone don't fail the run (exit 0)."""
     low = CredentialFinding("risky_setting", "LOW", "t", "d", "loc", "fix")
     with patch("hids.cli.run_credaudit", return_value=[low]):
         assert main(["audit-credentials"]) == 0

@@ -10,6 +10,8 @@ FIXTURE = Path(__file__).parent / "fixtures" / "labeled_events.json"
 
 
 def test_benchmark_achieves_perfect_score_on_hand_curated_fixture():
+    """On the labeled fixture: no FP, no FN, and each malicious case fires the rule it was
+    written to test (not just any rule)."""
     result = benchmark(load_labeled_fixture(FIXTURE))
 
     assert result.false_positives == 0, "a rule fired on a case labeled benign"
@@ -20,6 +22,7 @@ def test_benchmark_achieves_perfect_score_on_hand_curated_fixture():
 
 
 def test_score_events_groups_findings_by_process_and_ranks_by_severity():
+    """Findings are grouped per process and returned highest score first."""
     events = list(load_json_fixture(FIXTURE))
     risks = score_events(events)
 
@@ -29,6 +32,8 @@ def test_score_events_groups_findings_by_process_and_ranks_by_severity():
 
 
 def test_load_labeled_fixture_rejects_event_count_mismatch():
+    """If events and labels don't line up one-to-one, loading fails rather than pairing
+    labels with the wrong events."""
     # If the event loader ever stops yielding exactly one event per row, the
     # zip in load_labeled_fixture would silently misalign labels -- guard it.
     with patch("hids.scorer.load_json_fixture", return_value=[]):

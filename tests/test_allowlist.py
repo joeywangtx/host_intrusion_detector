@@ -14,6 +14,7 @@ EXAMPLE = Path(__file__).parent.parent / "allowlist.example.json"
 
 
 def _current_user() -> str:
+    """Helper: this machine's username, with a fallback for CI runners that have none."""
     try:
         return getpass.getuser()
     except OSError:  # no USERNAME/USER/LOGNAME and no pwd entry
@@ -71,6 +72,7 @@ KNOWN_GOOD = [
 
 
 def _event(image, command_line, guid="g1"):
+    """Helper: a Sysmon process-create event for the given executable and command line."""
     return Event(
         event_id=1,
         timestamp=datetime(2026, 10, 23, 10, 0, 0),
@@ -82,6 +84,7 @@ def _event(image, command_line, guid="g1"):
 
 
 def _write(tmp_path, payload):
+    """Helper: save an allowlist dict as JSON in the temp dir and return its path."""
     path = tmp_path / "allow.json"
     path.write_text(json.dumps(payload), encoding="utf-8")
     return path
@@ -89,6 +92,8 @@ def _write(tmp_path, payload):
 
 @pytest.mark.parametrize("image,command_line", KNOWN_GOOD)
 def test_example_allowlist_suppresses_known_good(image, command_line):
+    """Each real known-good command from a dev workstation trips a rule on its own, and
+    the shipped example allowlist silences it."""
     event = _event(image, command_line)
     assert evaluate(event), "fixture should trip a rule, or this test proves nothing"
     allowlist = load_allowlist(EXAMPLE)
@@ -110,17 +115,22 @@ def test_example_allowlist_suppresses_known_good(image, command_line):
     (rf"{HOME}\AppData\Local\Temp\CodeSetup-stable-evil.exe", ""),
 ])
 def test_example_allowlist_keeps_lookalikes(image, command_line):
+    """Lookalikes of allowlisted commands still alert: appended payloads, other encoded
+    blobs, pwsh from a user-writable path, fake setup names. The allowlist mustn't be a
+    bypass."""
     allowlist = load_allowlist(EXAMPLE)
     assert score_events([_event(image, command_line)], allowlist=allowlist)
 
 
 def test_entry_only_suppresses_its_own_rule(tmp_path):
+    """An entry scoped to one rule doesn't silence other rules firing on the same process."""
     path = _write(tmp_path, {"entries": [{"rule": "EXEC_FROM_TEMP", "image": r".*\\powershell\.exe"}]})
     risks = score_events([_event(PS32, f"{PS32} -nop")], allowlist=load_allowlist(path))
     assert [f.rule_id for f in risks[0].findings] == ["ENCODED_POWERSHELL"]
 
 
 def test_hits_count_suppressed_findings_per_entry(tmp_path):
+    """Each entry counts how many findings it suppressed, so the scan can report it."""
     path = _write(tmp_path, {"entries": [{"name": "nop", "rule": "ENCODED_POWERSHELL", "command_line": ".* -nop"}]})
     allowlist = load_allowlist(path)
     score_events([_event(PS32, "powershell.exe -nop", guid=f"g{i}") for i in range(3)], allowlist=allowlist)
@@ -135,5 +145,8 @@ def test_hits_count_suppressed_findings_per_entry(tmp_path):
     ({"entries": [{"rule": "ENCODED_POWERSHELL", "image": "("}]}, "bad 'image' pattern"),
 ])
 def test_load_rejects_malformed_allowlists(tmp_path, payload, message):
+    """Bad allowlists fail loudly with a specific message instead of silently allowing
+    too much or too little. Covers a misspelled key, a missing rule, no patterns and a
+    broken regex."""
     with pytest.raises(AllowlistError, match=message):
         load_allowlist(_write(tmp_path, payload))
