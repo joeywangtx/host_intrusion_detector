@@ -59,13 +59,6 @@ KNOWN_GOOD = [
            '"$__claudeCodeScript = $env:CLAUDE_CODE_SHELL_LAUNCHER_SCRIPT; '
            '$env:CLAUDE_CODE_SHELL_LAUNCHER_SCRIPT = $null; Invoke-Expression -Command $__claudeCodeScript" '),
     (PWSH, f'"{PWSH}" -NoProfile -NonInteractive -NoLogo -EncodedCommand {PARSER_B64}'),
-    (PS32, '"powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File '
-           r'"C:\Program Files\WindowsApps\AppUp.IntelArcSoftware_26.36.2702.0_x64__8j3eq9eme6ctt\VFS'
-           r'\ProgramFilesX64\Intel\Intel Graphics Software\SetupEventChannels.ps1"'),
-    (r"C:\Windows\System32\schtasks.exe",
-     r'schtasks.exe /Create /tn "Microsoft\Office\Office Feature Updates Logon" /XML '
-     r'"C:\ProgramData\Microsoft\ClickToRun\{9AC08E99-230B-47e8-9721-4577B7F124EA}'
-     r'\Microsoft_Office_Office Feature Updates Logon.xml"'),
     (rf"{HOME}\AppData\Local\Temp\vscode-stable-user-x64\CodeSetup-stable-e646868227c3e3a9e3f24277c8c7220be42c0be7.exe", ""),
     (rf"{HOME}\AppData\Local\Temp\is-B2DH1.tmp\CodeSetup-stable-e646868227c3e3a9e3f24277c8c7220be42c0be7.tmp", ""),
 ]

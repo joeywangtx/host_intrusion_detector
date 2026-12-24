@@ -11,6 +11,7 @@ import json
 import re
 import subprocess
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Iterable, Iterator
@@ -27,6 +28,14 @@ _NS = {"e": "http://schemas.microsoft.com/win/2004/08/events/event"}
 # a traceback.
 class CollectorError(RuntimeError):
     pass
+
+
+@dataclass
+class CollectStats:
+    """Filled in while events are read, so the CLI can report what was
+    dropped instead of dropping it silently."""
+    # Events wevtutil returned that could not be parsed and were skipped.
+    skipped: int = 0
 
 
 # Errors _parse_event_xml can raise on a malformed / partial event chunk,
@@ -83,12 +92,15 @@ def _parse_event_xml(xml_text: str) -> Event:
     return Event(event_id=event_id, timestamp=timestamp, computer=computer, extra=data)
 
 
-def read_evtx_via_wevtutil(channel: str, max_events: int = 0) -> Iterator[Event]:
+def read_evtx_via_wevtutil(
+    channel: str, max_events: int = 0, stats: CollectStats | None = None
+) -> Iterator[Event]:
     """Read events (newest first) from a live/exported channel using `wevtutil qe`.
 
     `channel` can be a live channel name (e.g. SYSMON_CHANNEL) or a path to
     an exported .evtx file (wevtutil auto-detects and adds /lf for files).
     `max_events` caps how many of the newest events are read; 0 means no limit.
+    Events that can't be parsed are skipped and counted in `stats.skipped`.
     """
     if max_events < 0:
         raise ValueError("max_events must be >= 0")
@@ -124,6 +136,8 @@ def read_evtx_via_wevtutil(channel: str, max_events: int = 0) -> Iterator[Event]
         try:
             yield _parse_event_xml(chunk + "</Event>")
         except _MALFORMED_EVENT_ERRORS:
+            if stats is not None:
+                stats.skipped += 1
             continue
 
 
@@ -134,38 +148,70 @@ def load_json_fixture(path: str | Path) -> Iterator[Event]:
     directly, or a raw Sysmon-style dict under "raw" with the same keys
     `_parse_event_xml` extracts (ProcessGuid, CommandLine, etc.) plus
     "EventID" and "TimeCreated".
+
+    Raises CollectorError if the file is missing, unreadable, not JSON, or
+    has a row that doesn't fit either shape.
     """
-    payload = json.loads(Path(path).read_text(encoding="utf-8"))
-    for item in payload:
-        if "raw" in item:
-            raw = item["raw"]
-            yield Event(
-                event_id=raw["EventID"],
-                timestamp=datetime.fromisoformat(raw["TimeCreated"]),
-                computer=raw.get("Computer", "TESTHOST"),
-                process_guid=raw.get("ProcessGuid", ""),
-                process_id=int(raw.get("ProcessId", 0) or 0),
-                image=raw.get("Image", ""),
-                command_line=raw.get("CommandLine", ""),
-                parent_process_guid=raw.get("ParentProcessGuid", ""),
-                parent_process_id=int(raw.get("ParentProcessId", 0) or 0),
-                parent_image=raw.get("ParentImage", ""),
-                parent_command_line=raw.get("ParentCommandLine", ""),
-                user=raw.get("User", ""),
-                extra=raw,
-            )
-        else:
-            item = dict(item)
-            item["timestamp"] = datetime.fromisoformat(item["timestamp"])
-            yield Event(**item)
+    payload = read_json(path)
+    if not isinstance(payload, list):
+        raise CollectorError(f"fixture {path} must be a JSON list of events")
+    for i, item in enumerate(payload):
+        try:
+            event = _fixture_row_to_event(item)
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            raise CollectorError(f"fixture {path}, row {i}: not a valid event ({type(exc).__name__}: {exc})") from exc
+        yield event
 
 
-def load_events(source: str, max_events: int = 0) -> Iterable[Event]:
+def read_json(path: str | Path):
+    """Read a JSON file, turning a missing/unreadable/invalid file into a
+    CollectorError the CLI can print."""
+    path = Path(path)
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise CollectorError(f"file not found: {path}") from exc
+    except OSError as exc:
+        raise CollectorError(f"could not read {path}: {exc.strerror or exc}") from exc
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise CollectorError(f"{path} is not valid JSON: {exc}") from exc
+
+
+def _fixture_row_to_event(item: dict) -> Event:
+    if "raw" in item:
+        raw = item["raw"]
+        return Event(
+            event_id=raw["EventID"],
+            timestamp=datetime.fromisoformat(raw["TimeCreated"]),
+            computer=raw.get("Computer", "TESTHOST"),
+            process_guid=raw.get("ProcessGuid", ""),
+            process_id=int(raw.get("ProcessId", 0) or 0),
+            image=raw.get("Image", ""),
+            command_line=raw.get("CommandLine", ""),
+            parent_process_guid=raw.get("ParentProcessGuid", ""),
+            parent_process_id=int(raw.get("ParentProcessId", 0) or 0),
+            parent_image=raw.get("ParentImage", ""),
+            parent_command_line=raw.get("ParentCommandLine", ""),
+            user=raw.get("User", ""),
+            extra=raw,
+        )
+    item = dict(item)
+    item["timestamp"] = datetime.fromisoformat(item["timestamp"])
+    return Event(**item)
+
+
+def load_events(source: str, max_events: int = 0, stats: CollectStats | None = None) -> Iterable[Event]:
     """Dispatch on source type: live channel name, .evtx path, or .json fixture.
 
     `max_events` (0 = unlimited) applies to the wevtutil path only; JSON
-    fixtures are always loaded whole.
+    fixtures are always loaded whole. `stats`, if given, receives the count of
+    unparseable events skipped.
     """
-    if source.lower().endswith(".json"):
+    lowered = source.lower()
+    # Check files up front: for a missing .evtx, wevtutil's own error suggests
+    # Sysmon isn't installed, which sends the user the wrong way.
+    if lowered.endswith((".json", ".evtx")) and not Path(source).is_file():
+        raise CollectorError(f"file not found: {source}")
+    if lowered.endswith(".json"):
         return list(load_json_fixture(source))
-    return list(read_evtx_via_wevtutil(source, max_events=max_events))
+    return list(read_evtx_via_wevtutil(source, max_events=max_events, stats=stats))

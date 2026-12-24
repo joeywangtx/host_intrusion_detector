@@ -6,8 +6,10 @@ import pytest
 
 from hids.collector import (
     CollectorError,
+    CollectStats,
     _parse_event_xml,
     _parse_systemtime,
+    load_events,
     read_evtx_via_wevtutil,
 )
 
@@ -21,6 +23,7 @@ SYSMON_PROC_CREATE = (
     "</System><EventData>"
     "<Data Name='ProcessGuid'>{aabbccdd}</Data><Data Name='ProcessId'>1001</Data>"
     "<Data Name='Image'>C:\\Windows\\System32\\cmd.exe</Data>"
+    "<Data Name='OriginalFileName'>Cmd.Exe</Data>"
     "<Data Name='CommandLine'>cmd.exe /c whoami</Data>"
     "<Data Name='ParentImage'>C:\\Windows\\explorer.exe</Data>"
     "<Data Name='ParentProcessId'>500</Data>"
@@ -53,6 +56,7 @@ def test_parse_event_xml_process_create():
     assert event.command_line == "cmd.exe /c whoami"
     assert event.parent_image_name == "explorer.exe"
     assert event.process_id == 1001
+    assert event.original_file_name == "cmd.exe"
 
 
 def test_parse_event_xml_non_process_event_uses_extra_bag():
@@ -73,10 +77,36 @@ def test_read_evtx_skips_malformed_chunks_but_keeps_good_ones():
     """One corrupt record doesn't throw away the whole log; good records still come through."""
     # One valid record, one truncated/garbage record, concatenated as wevtutil does.
     blob = SYSMON_PROC_CREATE + "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><EventID>oops</EventID></System></Event>"
+    stats = CollectStats()
     with patch("hids.collector.subprocess.run", return_value=_fake_run(blob)):
-        events = list(read_evtx_via_wevtutil("Microsoft-Windows-Sysmon/Operational"))
+        events = list(read_evtx_via_wevtutil("Microsoft-Windows-Sysmon/Operational", stats=stats))
     assert len(events) == 1
     assert events[0].image_name == "cmd.exe"
+    assert stats.skipped == 1, "the skipped record must be counted, not dropped silently"
+
+
+@pytest.mark.parametrize("name", ["missing.json", "missing.evtx"])
+def test_load_events_missing_file_raises_collector_error(tmp_path, name):
+    """A file path that doesn't exist gives a plain "file not found", not a traceback
+    or wevtutil's "is Sysmon installed?" hint."""
+    with patch("hids.collector.subprocess.run") as run:
+        with pytest.raises(CollectorError, match="file not found"):
+            load_events(str(tmp_path / name))
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize("content, message", [
+    ("{not json", "not valid JSON"),
+    ('{"events": []}', "must be a JSON list"),
+    ('[{"raw": {"TimeCreated": "2026-08-20T10:00:00"}}]', "row 0"),
+])
+def test_load_events_bad_fixture_raises_collector_error(tmp_path, content, message):
+    """A fixture that isn't JSON, isn't a list, or has a row missing a field raises
+    CollectorError naming the problem."""
+    path = tmp_path / "bad.json"
+    path.write_text(content, encoding="utf-8")
+    with pytest.raises(CollectorError, match=message):
+        load_events(str(path))
 
 
 def test_read_evtx_is_unlimited_by_default():

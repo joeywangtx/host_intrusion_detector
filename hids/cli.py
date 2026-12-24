@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 
 from hids.allowlist import AllowlistError, load_allowlist
-from hids.collector import SYSMON_CHANNEL, CollectorError, load_events
+from hids.collector import SYSMON_CHANNEL, CollectorError, CollectStats, load_events
 from hids.credaudit_bridge import CredauditNotFound, run_credaudit
 from hids.scorer import ProcessRisk, benchmark, load_labeled_fixture, score_events
 
@@ -26,13 +26,14 @@ _DEFAULT_FIXTURE = Path(__file__).resolve().parent.parent / "tests" / "fixtures"
 
 def cmd_scan(args: argparse.Namespace) -> int:
     source = args.source or SYSMON_CHANNEL
+    stats = CollectStats()
     try:
         allowlist = load_allowlist(args.allowlist) if args.allowlist else None
-        events = load_events(source, max_events=args.max_events)
+        events = list(load_events(source, max_events=args.max_events, stats=stats))
     except (AllowlistError, CollectorError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    risks = score_events(list(events), allowlist=allowlist)
+    risks = score_events(events, allowlist=allowlist)
 
     if not risks:
         print("No findings.")
@@ -54,6 +55,13 @@ def cmd_scan(args: argparse.Namespace) -> int:
         print(f"\nSuppressed by allowlist ({sum(allowlist.hits.values())} findings):")
         for name, count in allowlist.hits.most_common():
             print(f"    {count:5}  {name}")
+
+    # Likewise for events that couldn't be parsed: a scan that quietly read
+    # half the log shouldn't look the same as a clean one.
+    summary = f"\nScanned {len(events):,} events"
+    if stats.skipped:
+        summary += f"; {stats.skipped:,} could not be parsed and were skipped"
+    print(summary + ".")
     return 0
 
 
@@ -82,7 +90,11 @@ def _group_identical(risks: list[ProcessRisk]) -> list[list[ProcessRisk]]:
 
 def cmd_benchmark(args: argparse.Namespace) -> int:
     path = Path(args.fixture) if args.fixture else _DEFAULT_FIXTURE
-    labeled_events = load_labeled_fixture(path)
+    try:
+        labeled_events = load_labeled_fixture(path)
+    except (CollectorError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
     result = benchmark(labeled_events)
     print(

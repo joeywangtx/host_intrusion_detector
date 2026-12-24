@@ -55,3 +55,12 @@ class Event:
     @property
     def parent_image_name(self) -> str:
         return self.parent_image.rsplit("\\", 1)[-1].lower() if self.parent_image else ""
+
+    @property
+    def original_file_name(self) -> str:
+        """The name compiled into the binary's version resource (Sysmon's
+        OriginalFileName), lowercased. It doesn't change when the file is
+        renamed. Empty when the event doesn't carry it; Sysmon writes "-"
+        for binaries with no version resource, which is also returned as ""."""
+        name = str(self.extra.get("OriginalFileName", "") or "").strip().lower()
+        return "" if name in ("-", "?") else name

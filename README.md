@@ -4,7 +4,7 @@
 [![Python](https://img.shields.io/badge/python-3.10%20%7C%203.12%20%7C%203.13-blue)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-A small host intrusion detection tool for Windows. It reads Sysmon event logs and flags suspicious behavior: encoded PowerShell, Office or a browser launching a shell (macro-dropper and drive-by-download chains), built-in binaries like `certutil`, `mshta` and `rundll32` downloading remote payloads, new scheduled tasks (a common persistence method), and programs running from temp or download folders. New to these terms? See the [Glossary](DETAIL.md#glossary).
+A small host intrusion detection tool for Windows. It reads Sysmon event logs and flags suspicious behavior: encoded PowerShell, PowerShell download cradles (download a script and run it in memory), Office or a browser launching a shell (macro-dropper and drive-by-download chains), built-in binaries like `certutil`, `mshta` and `rundll32` downloading remote payloads, new scheduled tasks (a common persistence method), programs running from temp or download folders, and any of those system binaries running under a different file name. New to these terms? See the [Glossary](DETAIL.md#glossary).
 
 I tested it in two ways, the same approach as my [LLM_Vulnerability_Scanner](https://github.com/joeywangtx/LLM_Vulnerability_Scanner) project:
 
@@ -20,21 +20,22 @@ Endpoint logs (full command lines, parent/child process trees) are what SOC anal
 ## Results
 
 ```
-Cases: 16  TP=8  FP=0  FN=0
+Cases: 20  TP=10  FP=0  FN=0
 Precision: 1.00  Recall: 1.00  F1: 1.00
 ```
 
 Each malicious case also names the rule it is meant to trigger, and the benchmark checks that this rule fired, not just any rule. Reproduce with `hids benchmark`.
 
-Caveat: the corpus is small (8 malicious/benign pairs, one per rule). 1.00/1.00 on 16 cases written by myself shows the rules work as designed. It doesn't show they would catch real attackers or stay quiet on a busy production network.
+Caveat: the corpus is small (10 malicious/benign pairs, at least one per rule). 1.00/1.00 on 20 cases written by myself shows the rules work as designed. It doesn't show they would catch real attackers or stay quiet on a busy production network.
 
 ### Real-world scan
 
-Five days of Sysmon logging on my dev workstation (Nov 20–25, 2026: 38,060 events, 13,609 process creates):
+Five days of Sysmon logging on my dev workstation (Nov 20–25, 2026: 38,060 events, 13,609 process creates, 109 rule hits):
 
-- **Nothing malicious, and no hits** on the four behavior rules (LOLBin download, Office/browser spawning a shell, scheduled task).
+- **Nothing malicious, and no hits** on the behavior rules (LOLBin download, PowerShell download cradle, Office/browser spawning a shell, scheduled task, renamed system binary).
 - **2 allowlist gaps, both fixed.** Claude Code switched its shell to PowerShell 7 (`pwsh.exe`), and a VS Code update changed the quoting in one of its commands. Together they caused 53 `ENCODED_POWERSHELL` false positives.
-- **2 `EXEC_FROM_TEMP` findings left in (Low).** One is a throwaway venv in an AI agent's Temp folder, the other an installer I opened from Downloads. The rule is right about the behavior; whether it's benign depends on who ran it.
+- **32 `EXEC_FROM_TEMP` findings left in (Low), from two sources.** 30 come from a throwaway venv in an AI agent's Temp folder, and 2 from one installer I opened from Downloads (it ran once, then again elevated). The rule is right about the behavior; whether it's benign depends on who ran it.
+- **6 hits added by later rule fixes (December), all benign, left in.** `ENCODED_POWERSHELL` only knew some spellings of its flags: it missed `-ExecutionPolicy Bypass`, `-noprof`/`-NoProfile`, `-win hidden` and others when no other flag was present. Rescanning the same export with the fixes gives 115 hits. 1 is a Claude Code session running a script with `pwsh -ExecutionPolicy Bypass -File`. 5 are plain `-NoProfile` commands, also from Claude Code (Pester test runs, version checks). `-NoProfile` and `-NonInteractive` are routine in ordinary scripts, so when they're the only flags the finding is Low, not High: the rule still fires on every flag it lists, but this noise ranks with the Low findings instead of next to real indicators. [DETAIL.md](DETAIL.md#real-world-scan-november-2026) explains the trade-off.
 
 What I learned:
 
@@ -47,14 +48,18 @@ Full breakdown: [DETAIL.md › Real-world scan](DETAIL.md#real-world-scan-novemb
 
 | Rule | Event source | MITRE ATT&CK | Severity |
 |---|---|---|---|
-| `ENCODED_POWERSHELL` | Sysmon ID 1 (process create) | T1059.001 | High |
+| `ENCODED_POWERSHELL` | Sysmon ID 1 (process create) | T1059.001 | High; Low if `-NoProfile`/`-NonInteractive` are the only flags |
+| `POWERSHELL_DOWNLOAD_CRADLE` | ID 1 (download + `IEX`, also inside `-EncodedCommand`) | T1059.001 | High |
 | `OFFICE_SPAWNED_SHELL` | ID 1 | T1566.001 | Critical |
 | `BROWSER_SPAWNED_SHELL` | ID 1 | T1189 | High |
 | `SCHEDULED_TASK_CREATED` | ID 4698, or `schtasks /create` via ID 1 | T1053.005 | Medium |
 | `LOLBIN_DOWNLOAD` | ID 1 (certutil/mshta/rundll32/regsvr32/bitsadmin) | T1105 | High |
 | `EXEC_FROM_TEMP` | ID 1 | T1204 | Low |
+| `RENAMED_SYSTEM_BINARY` | ID 1 (`OriginalFileName` names a watched binary, file name differs) | T1036.003 | High |
 
-The rules are narrow on purpose. `OFFICE_SPAWNED_SHELL` only fires when the child process is a shell or script engine, since Word starts `splwow64.exe` every time you print. `LOLBIN_DOWNLOAD` only fires when the command line also has a download indicator, not on every certutil call.
+Sysmon records each binary's original file name from its version resource, which stays the same when the file is renamed. The rules that look for `powershell.exe`, `certutil.exe` and the rest check both names, so a copy renamed to `svc.exe` is still caught.
+
+The rules are narrow on purpose. `OFFICE_SPAWNED_SHELL` only fires when the child process is a shell or script engine, since Word starts `splwow64.exe` every time you print. `LOLBIN_DOWNLOAD` only fires when the command line also has a download indicator, not on every certutil call. `POWERSHELL_DOWNLOAD_CRADLE` needs a download *and* a command that runs the result (`IEX`), so `Invoke-WebRequest -OutFile` alone stays quiet. Installers that use the same one-liner (`irm https://get.scoop.sh | iex`) do fire.
 
 ## Install
 
@@ -82,7 +87,7 @@ hids scan path\to\exported.evtx
 # Only read the newest 500 events (default --max-events 0 = whole log)
 hids scan --max-events 500
 
-# Suppress known-good activity (Claude Code, VS Code updater, Office, ...);
+# Suppress known-good activity (Claude Code, VS Code updater);
 # the report ends with a count of what each allowlist entry hid
 hids scan --allowlist allowlist.example.json
 
@@ -112,7 +117,7 @@ The tool doesn't install Sysmon for you. It needs admin rights, so I kept it a m
 |---|---|
 | `hids/events.py` | `Event` dataclass: Sysmon EventID 1 (process create) fields, plus an `extra` dict for other event IDs |
 | `hids/collector.py` | Reads events from the live Sysmon channel, an exported `.evtx` file, or a JSON fixture, using `wevtutil` (no extra install) |
-| `hids/rules.py` | The 6 detection rules; each returns a `Finding` with a severity and MITRE ATT&CK ID |
+| `hids/rules.py` | The 8 detection rules; each returns a `Finding` with a severity and MITRE ATT&CK ID |
 | `hids/scorer.py` | Sums findings per process into a risk score; scores the rules against the labeled fixture |
 | `hids/allowlist.py` | Loads a JSON allowlist and drops findings whose rule and event fields (full-match regex) match a known-good entry |
 | `hids/credaudit_bridge.py` | Runs `credaudit --json` and converts its findings to HIDS risk scores |
@@ -126,15 +131,15 @@ Architecture notes: [`DESIGN.md`](DESIGN.md). Longer writeup with examples and a
 python -m pytest -q
 ```
 
-65 tests:
-- `test_rules.py`: one malicious/benign pair per rule
+132 tests:
+- `test_rules.py`: one malicious/benign pair per rule, plus the PowerShell flag spellings (abbreviations, `/` and Unicode dashes, colon form, quoted values), download cradles (plain, backtick-obfuscated, encoded) and renamed binaries
 - `test_scorer.py`: regression test on the benchmark corpus
-- `test_collector.py`: XML parsing and `wevtutil` error handling, using captured sample output
+- `test_collector.py`: XML parsing, `wevtutil` error handling, counting skipped events, and missing or malformed input files, using captured sample output
 - `test_allowlist.py`: the allowlist hides known-good activity but nothing else. For example, `pwsh.exe` is only trusted from its normal install folders and still gets flagged anywhere else.
 - `test_cli.py`: subcommand exit codes
 - `test_credaudit_bridge.py`: `hids audit-credentials`, which runs my separate credaudit tool. The tests fake credaudit's output, so credaudit doesn't need to be installed. They check that its findings are read correctly and that a clear error is shown when credaudit isn't installed.
 
-The labeled corpus is `tests/fixtures/labeled_events.json` (16 hand-labeled synthetic events, 8 pairs). CI runs the tests and the benchmark on Linux and Windows with Python 3.10, 3.12 and 3.13.
+The labeled corpus is `tests/fixtures/labeled_events.json` (20 hand-labeled synthetic events, 10 pairs). CI runs the tests and the benchmark on Linux and Windows with Python 3.10, 3.12 and 3.13.
 
 ## Status
 

@@ -37,17 +37,6 @@
       "rule": "EXEC_FROM_TEMP",
       "image": "C:\\\\Users\\\\[^\\\\]+\\\\AppData\\\\Local\\\\Temp\\\\(?:vscode-stable-user-x64\\\\CodeSetup-stable-[0-9a-f]{40}\\.exe|is-[A-Z0-9]+\\.tmp\\\\CodeSetup-stable-[0-9a-f]{40}\\.tmp)",
       "note": "Path-only match: any file dropped in temp under this name would also match. Add a parent_image matcher to tighten it."
-    },
-    {
-      "name": "Intel Arc graphics software: register event channels",
-      "rule": "ENCODED_POWERSHELL",
-      "command_line": "\"?(?:C:\\\\Windows\\\\(?:System32|SysWOW64)\\\\WindowsPowerShell\\\\v1\\.0\\\\)?powershell\\.exe\"? -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"C:\\\\Program Files\\\\WindowsApps\\\\AppUp\\.IntelArcSoftware_[0-9.]+_x64__8j3eq9eme6ctt\\\\VFS\\\\ProgramFilesX64\\\\Intel\\\\Intel Graphics Software\\\\SetupEventChannels\\.ps1\""
-    },
-    {
-      "name": "Office Click-to-Run: feature update tasks",
-      "rule": "SCHEDULED_TASK_CREATED",
-      "image": "C:\\\\Windows\\\\System32\\\\schtasks\\.exe",
-      "command_line": "schtasks\\.exe /Create /tn \"Microsoft\\\\Office\\\\Office Feature Updates(?: Logon)?\" /XML \"C:\\\\ProgramData\\\\Microsoft\\\\ClickToRun\\\\\\{[0-9A-Fa-f-]+\\}\\\\Microsoft_Office_Office Feature Updates(?: Logon)?\\.xml\""
     }
   ]
 }

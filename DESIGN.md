@@ -16,7 +16,9 @@ until I had a way to score it. So I built things in this order:
    parent process.
 3. Write the scorer (precision/recall/F1) and make it tell "a rule fired"
    apart from "the *right* rule fired."
-4. Only then write the six detection rules.
+4. Only then write the detection rules (six at first;
+   `RENAMED_SYSTEM_BINARY` and `POWERSHELL_DOWNLOAD_CRADLE` came later, each
+   with its own benchmark pair).
 5. Read live Sysmon logs last. See §8.
 
 It uses only the standard library (`dependencies = []` in `pyproject.toml`).
@@ -42,7 +44,7 @@ Events are read with `wevtutil`, which ships with Windows, instead of
                  │
                  ▼
    rules.py:  evaluate(event) -> list[Finding]
-     6 rules, each (Event) -> Finding | None
+     8 rules, each (Event) -> Finding | None
                  │
                  ▼
    scorer.py:
@@ -77,6 +79,7 @@ class Event:
     extra: dict          # everything else (TaskName for 4698, DestinationIp for 3, ...)
 
     image_name / parent_image_name   # -> "powershell.exe", lowercased basename
+    original_file_name               # Sysmon's OriginalFileName, lowercased; "" if absent
 ```
 
 Choices I made here:
@@ -91,6 +94,11 @@ Choices I made here:
   lowercase file names (`winword.exe`), but Sysmon gives full paths with mixed
   casing. Doing the `rsplit("\\", 1)[-1].lower()` in one place means no rule
   can get it slightly wrong.
+- **`original_file_name` reads `extra`, not a new field.** Sysmon takes
+  `OriginalFileName` from the binary's version resource, so it survives a
+  rename. Only the rules that care about binary identity read it, and it's
+  `""` both when the event lacks it and when Sysmon writes `-` (no version
+  resource), so "unknown" never looks like a name.
 - **The parent process is part of the event.** Sysmon EventID 1 includes the
   parent's image and command line, so "Word started PowerShell" can be checked
   from one event, with no state kept across events. That's why the rules can be
@@ -101,7 +109,10 @@ Choices I made here:
 ## 4. Collector ([`hids/collector.py`](hids/collector.py))
 
 `load_events(source)` looks at the string: `.json` goes to the fixture loader,
-anything else goes to `wevtutil`.
+anything else goes to `wevtutil`. A `.json` or `.evtx` path that doesn't exist
+raises `CollectorError("file not found: ...")` before either runs, because
+`wevtutil`'s own error for a missing file would come with the "is Sysmon
+installed?" hint, which points the wrong way.
 
 ### 4.1 `wevtutil` path
 
@@ -133,7 +144,10 @@ Notes:
 - **One bad event doesn't stop the scan.** `_MALFORMED_EVENT_ERRORS` groups
   `ET.ParseError, AttributeError, KeyError, ValueError` (a missing node, a
   missing attribute, a bad int). A corrupt event is skipped and the scan
-  continues.
+  continues, but it's counted: `load_events` takes an optional
+  `CollectStats`, and `hids scan` ends with "Scanned N events; M could not be
+  parsed and were skipped." A scan that quietly read half the log shouldn't
+  look the same as a clean one.
 - **`_parse_systemtime`.** Sysmon writes 9-digit (nanosecond) fractional
   seconds and a `Z`, but `datetime.fromisoformat` on Python 3.10 only accepts 3
   or 6 digits. The regex cuts the fraction to 6 digits and replaces `Z` with
@@ -145,7 +159,9 @@ Notes:
 fields, or `{"raw": {...}}` with Sysmon-style keys (`ProcessGuid`,
 `CommandLine`, `EventID`, `TimeCreated`), the same keys `_parse_event_xml`
 pulls out. The benchmark corpus uses the `raw` format so the fixtures look like
-real Sysmon data.
+real Sysmon data. A missing file, invalid JSON, or a row missing a required
+field raises `CollectorError` naming the file (and row), so `hids scan` and
+`hids benchmark` print one line and exit 2 instead of a traceback.
 
 ---
 
@@ -177,12 +193,21 @@ just a keyword:
 
 | Rule | Condition (more than a keyword) |
 |---|---|
-| `ENCODED_POWERSHELL` | image is powershell/pwsh **and** command line has one of the PowerShell flags below |
+| `ENCODED_POWERSHELL` | image is powershell/pwsh **and** command line has one of the PowerShell flags below. High if any strong flag is present, Low if only weak ones are |
+| `POWERSHELL_DOWNLOAD_CRADLE` | image is powershell/pwsh **and** the command line, or any decoded `-EncodedCommand` payload, has a download call **and** an execute call (below) |
 | `OFFICE_SPAWNED_SHELL` | parent in Office set **and child in the shell/script set** (Word starts `splwow64.exe` all the time, and that isn't a shell) |
 | `BROWSER_SPAWNED_SHELL` | parent in browser set **and** child in the shell/script set (not one of the browser's own helper processes) |
 | `LOLBIN_DOWNLOAD` | image in LOLBin set **and** command line has a download indicator (URL / `-urlcache` / `DownloadString`), not every `certutil` call |
 | `SCHEDULED_TASK_CREATED` | EventID 4698, **or** EventID 1 with `schtasks.exe` **and** `/create` (not `/query`) |
 | `EXEC_FROM_TEMP` | image path under `\AppData\Local\Temp\` / `\Windows\Temp\` / `\Downloads\` |
+| `RENAMED_SYSTEM_BINARY` | `OriginalFileName` is one of the binaries the other rules watch **and** the file on disk has a different name |
+
+Every rule that checks which binary ran (the two PowerShell rules, the two
+`*_SPAWNED_SHELL` rules, `LOLBIN_DOWNLOAD`, `schtasks` in
+`SCHEDULED_TASK_CREATED`) goes through `_process_names(event)`: the file name
+on disk **and** the original file name. So `powershell.exe` copied to
+`svc.exe` fires `RENAMED_SYSTEM_BINARY` and still gets its flags checked.
+`pwsh.exe` is the one alias needed: its version resource names `pwsh.dll`.
 
 The sets and patterns the rules use (all matched case-insensitively against
 the lowercase file name or the command line):
@@ -193,15 +218,52 @@ the lowercase file name or the command line):
 | Browser set (`_BROWSER_PARENTS`) | `chrome.exe`, `msedge.exe`, `firefox.exe` | `BROWSER_SPAWNED_SHELL` |
 | Shell/script set (`_SUSPICIOUS_CHILDREN`) | shells: `powershell.exe`, `pwsh.exe`, `cmd.exe`; script hosts: `wscript.exe`, `cscript.exe`; LOLBins: `mshta.exe`, `rundll32.exe`, `regsvr32.exe`, `certutil.exe` | `OFFICE_SPAWNED_SHELL`, `BROWSER_SPAWNED_SHELL` |
 | LOLBin set (`_LOLBINS`) | `certutil.exe`, `mshta.exe`, `regsvr32.exe`, `rundll32.exe`, `bitsadmin.exe` | `LOLBIN_DOWNLOAD` |
-| PowerShell flags (`_ENCODED_PS_PATTERN`) | `-enc` / `-encodedcommand`; `-e` followed by a Base64 string of 20+ characters; `-noni` (non-interactive); `-nop` (no profile); `-w hidden` / `-windowstyle hidden`; `-bypass` (execution policy) | `ENCODED_POWERSHELL` |
+| PowerShell flags (`_STRONG_PS_PATTERN`, `_WEAK_PS_PATTERN`) | Strong: `-EncodedCommand` and every abbreviation down to `-en`, plus its alias `-ec`; `-e` followed by a Base64 string of 20+ characters, quoted or not; `-ExecutionPolicy Bypass` with any abbreviation down to `-ex` or the alias `-ep`; `-WindowStyle Hidden` down to `-w`, with the value `hidden` or its enum number `1`. Weak: `-NonInteractive` down to `-non`; `-NoProfile` down to `-nop`. A value may follow a space or a colon (`-w:hidden`) and may be quoted. Each switch may start with `-`, `/`, or an en dash, em dash or horizontal bar, as PowerShell allows, and must start a word, so `C:/enc/` in a path doesn't count | `ENCODED_POWERSHELL` |
+| Download calls (`_PS_DOWNLOAD`) | `DownloadString`, `DownloadData`, `DownloadFile`, `Net.WebClient`, `HttpClient`, `Invoke-WebRequest`/`iwr`, `Invoke-RestMethod`/`irm`, `Start-BitsTransfer`, `curl`, `wget` | `POWERSHELL_DOWNLOAD_CRADLE` |
+| Execute calls (`_PS_EXECUTE`) | `IEX` / `Invoke-Expression`, `[scriptblock]::Create`. Backticks are stripped first, so `` I`E`X `` counts | `POWERSHELL_DOWNLOAD_CRADLE` |
+| Rename-watched set (`_RENAME_WATCHED`) | shell/script set + LOLBin set + `schtasks.exe` | `RENAMED_SYSTEM_BINARY` |
 | Download indicators (`_DOWNLOAD_INDICATORS`) | `http://`, `https://`, `-urlcache`, `bitstransfer`, `downloadstring`, `downloadfile` | `LOLBIN_DOWNLOAD` |
 | Temp/download paths (`_SUSPICIOUS_PATHS`) | `\AppData\Local\Temp\`, `\Windows\Temp\`, `\Downloads\` | `EXEC_FROM_TEMP` |
 
 The shell/script set includes four LOLBins as well as real shells, because
 Word or a browser starting `mshta` or `regsvr32` is just as suspicious as
-starting `cmd.exe`. `ENCODED_POWERSHELL` matches any image name containing
-`powershell` or `pwsh`, and `SCHEDULED_TASK_CREATED` needs the image to be
-`schtasks.exe` with `/create` in the command line.
+starting `cmd.exe`. `ENCODED_POWERSHELL` matches any image name (or original
+name) containing `powershell` or `pwsh`, and `SCHEDULED_TASK_CREATED` needs
+the image to be `schtasks.exe` with `/create` in the command line.
+
+PowerShell lets you shorten any parameter to an unambiguous prefix, so
+matching only the spellings people usually write leaves gaps. The first
+version of the pattern looked for `-bypass`, which nobody types (the real
+form is `-ExecutionPolicy Bypass`), and missed `-ec`, `-en`, `-enco` and
+`/enc`. The pattern is now built from every prefix of the full parameter
+name (`_prefixes`), and `test_rules.py` checks each spelling on its own.
+
+**Strong and weak flags.** The old `-nop\b` matched only those four letters,
+so the full `-NoProfile` never fired. Matching every spelling makes plain
+`-NoProfile` fire too, and that's common in harmless scripts: it added 5
+benign hits on the real-log scan, all High at first. So the flags are split
+by how much they say:
+
+- `_STRONG_PS_PATTERN`: an encoded command, `-ExecutionPolicy Bypass`, a
+  hidden window. Ordinary scripts rarely need these, and attackers almost
+  always use at least one. Any of them makes the finding **High (8)**.
+- `_WEAK_PS_PATTERN`: `-NoProfile`, `-NonInteractive`. Attackers use them,
+  but so does every build script. When they're the only flags, the finding
+  is **Low (3)**.
+
+Dropping the weak flags entirely (or counting them only next to a strong
+one) would also have removed the noise. But then the rule would list flags
+it never fires on, which is the same kind of silent gap as the old `-bypass`.
+With the split, the rule fires on everything it lists, and a routine
+`-NoProfile` ranks with the other Low findings instead of next to an encoded
+command (see DETAIL.md › Real-world scan, item 6).
+
+`POWERSHELL_DOWNLOAD_CRADLE` is the in-memory version of `LOLBIN_DOWNLOAD`.
+It decodes each `-EncodedCommand` argument (Base64 of UTF-16LE,
+`_decoded_commands`) and checks the plain command line and each payload, because
+that's where real cradles usually hide. It needs both a download call and
+an execute call, because either one alone is routine. The finding says
+whether the cradle was on the command line or inside the encoded payload.
 
 The benchmark corpus catches a rule that skips its second condition: every
 malicious case has a benign twin with the same binary (`certutil -urlcache`
@@ -277,7 +339,7 @@ expected rule isn't among them.
 
 Precision, recall and F1 are properties that handle a zero denominator.
 
-Current corpus: 16 cases (8 pairs), scoring 1.00/1.00/1.00. As the README
+Current corpus: 20 cases (10 pairs), scoring 1.00/1.00/1.00. As the README
 says, that shows the rules work as designed, not that they're accurate on
 data they haven't seen.
 
@@ -361,7 +423,18 @@ install, sits behind the collector so nothing else depends on it.
 
 - No state across events, so a "created a scheduled task *and* came from Temp
   within N seconds" chain can't be seen; each rule sees one event.
-- The corpus is 16 cases I wrote myself. 1.00/1.00 means the rules do what I
+- `RENAMED_SYSTEM_BINARY` trusts `OriginalFileName`, which is only as good as
+  the binary's version resource. An attacker who edits or strips that resource
+  gets past it, and a binary without one (Sysmon writes `-`) can't be checked.
+  Sysmon records no original name for the *parent* process, so a renamed
+  `WINWORD.EXE` as parent still gets past `OFFICE_SPAWNED_SHELL`.
+- `POWERSHELL_DOWNLOAD_CRADLE` matches names as text. It misses cradles
+  that build the names at run time (`'Down'+'loadString'`, `&(gcm i*x)`,
+  `Set-Alias`), and it can't see inside a script run with `-File`. It also
+  fires on legitimate install one-liners (`irm https://get.scoop.sh | iex`),
+  because the command line alone can't tell a trusted URL from a malicious
+  one. Those would need allowlist entries.
+- The corpus is 20 cases I wrote myself. 1.00/1.00 means the rules do what I
   designed them to do, not that they're accurate in the wild.
 - `LOLBIN_DOWNLOAD` matches download indicators as plain text (URL, `-urlcache`,
   `DownloadString`, ...). A LOLBin pulling a file from a network share

@@ -6,12 +6,11 @@ Bandit/dataset benchmark.
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from hids.allowlist import Allowlist
-from hids.collector import load_json_fixture
+from hids.collector import load_json_fixture, read_json
 from hids.events import Event
 from hids.rules import Finding, evaluate
 
@@ -58,7 +57,7 @@ def load_labeled_fixture(path: str | Path) -> list[tuple[Event, bool, str | None
     being silently truncated by ``zip``.
     """
     path = Path(path)
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload = read_json(path)
     events = list(load_json_fixture(path))
     if len(events) != len(payload):
         raise ValueError(

@@ -1,3 +1,4 @@
+import re
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
@@ -32,8 +33,12 @@ def test_scan_fixture_prints_ranked_findings(capsys):
     assert main(["scan", str(FIXTURE)]) == 0
     out = capsys.readouterr().out
     assert "OFFICE_SPAWNED_SHELL" in out
-    # Highest score (Office->shell, severity 10) must be printed before a lower one.
-    assert out.index("score 10") < out.index("score 8")
+    scores = [int(s) for s in re.findall(r"\[score (\d+)\]", out)]
+    assert scores == sorted(scores, reverse=True)
+    # The Office macro case (Word -> PowerShell download cradle) trips two rules
+    # and must be the top line.
+    assert scores[0] > scores[1]
+    assert out.index("OFFICE_SPAWNED_SHELL") < out.index("[score", out.index("[score") + 1)
 
 
 def _ps_event(guid, command_line):
@@ -96,6 +101,40 @@ def test_scan_reports_collector_error_as_exit_2(capsys):
     with patch("hids.cli.load_events", side_effect=CollectorError("no wevtutil")):
         assert main(["scan"]) == 2
     assert "no wevtutil" in capsys.readouterr().err
+
+
+def test_scan_missing_file_exits_2(tmp_path, capsys):
+    """Scanning a file that doesn't exist exits 2 with a one-line message, not a traceback."""
+    missing = tmp_path / "nope.evtx"
+    assert main(["scan", str(missing)]) == 2
+    assert f"file not found: {missing}" in capsys.readouterr().err
+
+
+def test_benchmark_missing_fixture_exits_2(tmp_path, capsys):
+    """`hids benchmark` with a fixture path that doesn't exist exits 2 with a message."""
+    assert main(["benchmark", str(tmp_path / "nope.json")]) == 2
+    assert "file not found" in capsys.readouterr().err
+
+
+def test_scan_reports_event_count_and_skipped_events(capsys):
+    """The report ends with how many events were scanned and how many unreadable ones
+    were skipped."""
+    def fake_load(source, max_events=0, stats=None):
+        stats.skipped = 3
+        return [_ps_event("g1", "powershell.exe -File ok.ps1")]
+
+    with patch("hids.cli.load_events", side_effect=fake_load):
+        assert main(["scan"]) == 0
+    out = capsys.readouterr().out
+    assert "Scanned 1 events; 3 could not be parsed and were skipped." in out
+
+
+def test_scan_without_skips_reports_count_only(capsys):
+    """With nothing skipped, the summary is just the event count."""
+    assert main(["scan", str(FIXTURE)]) == 0
+    out = capsys.readouterr().out
+    assert "Scanned 20 events." in out
+    assert "skipped" not in out
 
 
 def test_audit_credentials_missing_tool_exits_2(capsys):
